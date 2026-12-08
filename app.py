@@ -13,10 +13,8 @@ import requests
 if getattr(sys, "frozen", False):
     os.environ["PLAYWRIGHT_BROWSERS_PATH"] = "0"
 
-from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
-from playwright.sync_api import sync_playwright
-
-from clash import ensure_overseas_connection, stop_clash
+from browser import BrowserSession
+from clash import ensure_overseas_connection
 from dl import clear_segments, concat_ts, download_segments, parse_m3u8
 from parse import (
     build_headers,
@@ -32,7 +30,6 @@ if getattr(sys, "frozen", False):
 else:
     BASE_DIR = Path(__file__).resolve().parent
 SEGMENT_DIR = BASE_DIR / "segments"
-TOKEN_WAIT_SECONDS = 60
 
 
 class MissAvApp:
@@ -48,12 +45,17 @@ class MissAvApp:
         self.video_url = None
         self.session = None
         self.auto_output = ""
+        self.browser_session = BrowserSession(
+            log=lambda message: self.post("log", message)
+        )
+        self.page_opened = False
 
         self.url_var = tk.StringVar()
         self.output_var = tk.StringVar()
         self.status_var = tk.StringVar(value="等待解析")
 
         self._build_ui()
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(100, self._poll_events)
 
     def _build_ui(self):
@@ -65,20 +67,22 @@ class MissAvApp:
         ttk.Label(frame, text="页面网址：").grid(row=0, column=0, sticky="w")
         self.url_entry = ttk.Entry(frame, textvariable=self.url_var)
         self.url_entry.grid(row=0, column=1, sticky="ew", padx=(6, 6))
-        self.url_entry.bind("<Return>", lambda _event: self.start_parse())
+        self.url_entry.bind("<Return>", lambda _event: self.open_page())
+        self.open_btn = ttk.Button(frame, text="打开网页", command=self.open_page)
+        self.open_btn.grid(row=0, column=2, sticky="ew", padx=(0, 6))
         self.parse_btn = ttk.Button(frame, text="解析", command=self.start_parse)
-        self.parse_btn.grid(row=0, column=2, sticky="ew")
+        self.parse_btn.grid(row=0, column=3, sticky="ew")
 
         ttk.Label(frame, text="保存文件：").grid(row=1, column=0, sticky="w", pady=(8, 0))
         ttk.Entry(frame, textvariable=self.output_var).grid(
             row=1, column=1, sticky="ew", padx=(6, 6), pady=(8, 0)
         )
         ttk.Button(frame, text="浏览...", command=self.choose_output).grid(
-            row=1, column=2, sticky="ew", pady=(8, 0)
+            row=1, column=2, columnspan=2, sticky="ew", pady=(8, 0)
         )
 
         bar = ttk.Frame(frame)
-        bar.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(10, 8))
+        bar.grid(row=2, column=0, columnspan=4, sticky="ew", pady=(10, 8))
         self.download_btn = ttk.Button(
             bar, text="下载", command=self.start_download, state="disabled"
         )
@@ -87,7 +91,7 @@ class MissAvApp:
 
         ttk.Label(frame, text="运行日志：").grid(row=3, column=0, sticky="w")
         self.log_text = scrolledtext.ScrolledText(frame, height=20, state="disabled")
-        self.log_text.grid(row=4, column=0, columnspan=3, sticky="nsew", pady=(4, 0))
+        self.log_text.grid(row=4, column=0, columnspan=4, sticky="nsew", pady=(4, 0))
 
     def post(self, kind, *args):
         self.events.put((kind, args))
@@ -126,6 +130,7 @@ class MissAvApp:
 
     def _set_busy(self, busy):
         self.busy = busy
+        self.open_btn.configure(state="disabled" if busy else "normal")
         self.parse_btn.configure(state="disabled" if busy else "normal")
         can_download = bool(self.video_url) and not busy
         self.download_btn.configure(state="normal" if can_download else "disabled")
@@ -141,29 +146,85 @@ class MissAvApp:
         if path:
             self.output_var.set(path)
 
+    def open_page(self):
+        if self.busy:
+            return
+
+        url = self.url_var.get().strip()
+        if not url:
+            messagebox.showwarning("提示", "请先输入视频页面网址。")
+            return
+        if not url.lower().startswith(("http://", "https://")):
+            url = "https://" + url
+            self.url_var.set(url)
+
+        self.page_opened = False
+        self.video_url = None
+        self.session = None
+        self._set_busy(True)
+        self._on_status("正在打开网页...")
+        self._log(f"正在打开网页：{url}")
+        threading.Thread(
+            target=self._open_page_worker, args=(url,), daemon=True
+        ).start()
+
+    def _open_page_worker(self, url):
+        try:
+            ensure_overseas_connection(log=lambda message: self.post("log", message))
+            page_url = self.browser_session.open(url)
+            self.post("page_opened", page_url)
+        except Exception as exc:
+            self.post("page_open_failed", f"打开网页失败：{exc}")
+
+    def _on_page_opened(self, page_url):
+        self.page_opened = True
+        if page_url:
+            self._log(f"网页已打开：{page_url}")
+        self._on_status("网页已打开，请在浏览器中进入正式视频页面后点击“解析”")
+        self._set_busy(False)
+
+    def _on_page_open_failed(self, message):
+        self.page_opened = False
+        self._on_error(message)
+
     def start_parse(self):
         if self.busy:
             return
 
-        main_url = self.url_var.get().strip()
-        if not main_url:
-            messagebox.showwarning("提示", "请先输入视频页面网址。")
+        if not self.page_opened:
+            messagebox.showwarning(
+                "提示",
+                "请先点击“打开网页”，并在浏览器中进入正式视频页面。",
+            )
             return
 
         self.video_url = None
         self.session = None
         self._set_busy(True)
-        self._on_status("正在启动浏览器...")
-        self._log(f"开始解析：{main_url}")
-        threading.Thread(target=self._parse_worker, args=(main_url,), daemon=True).start()
+        self._on_status("正在读取当前页面...")
+        self._log("开始解析当前页面")
+        threading.Thread(target=self._parse_worker, daemon=True).start()
 
-    def _parse_worker(self, main_url):
+    def _parse_worker(self):
+        result = None
+        error = None
         try:
-            html = self._get_page_html(main_url)
+            html, page_url = self.browser_session.read_html()
+            main_url = (
+                page_url
+                if page_url and page_url != "about:blank"
+                else self.url_var.get().strip()
+            )
+            if not main_url:
+                raise RuntimeError("无法获取当前页面地址。")
+
             token = extract_token_from_html(html)
             if not token:
-                raise RuntimeError("未能从网页内容中提取 token，页面可能未加载完成或需要人工验证。")
+                raise RuntimeError(
+                    "当前页面没有找到视频信息，请确认已经进入正式视频页面后再点击“解析”。"
+                )
 
+            self.post("log", f"解析页面：{main_url}")
             self.post("log", f"token：{token}")
             playlist_url = build_playlist_m3u8_url(token)
             headers = build_headers(main_url)
@@ -181,42 +242,31 @@ class MissAvApp:
             self.post("status", "正在获取视频播放列表...")
             video_url, video_text = fetch_video_m3u8(video_url, headers, session)
             self.post("log", f"视频播放列表获取成功，共 {len(video_text):,} 字符")
-            self.post("parsed", main_url, video_url, session)
+            result = (main_url, video_url, session)
         except Exception as exc:
-            self.post("error", f"解析失败：{exc}")
-
-    def _get_page_html(self, main_url):
-        try:
-            ensure_overseas_connection(log=lambda message: self.post("log", message))
-            self.post("log", "正在打开 Chromium（有头模式）...")
-            with sync_playwright() as playwright:
-                browser = playwright.chromium.launch(headless=False)
-                try:
-                    page = browser.new_page()
-                    try:
-                        page.goto(main_url, wait_until="domcontentloaded", timeout=60_000)
-                    except PlaywrightTimeoutError:
-                        self.post("log", "页面加载超时，继续尝试读取已加载内容...")
-
-                    deadline = time.time() + TOKEN_WAIT_SECONDS
-                    last_notice = 0
-                    html = ""
-                    while time.time() < deadline:
-                        if not browser.is_connected():
-                            raise RuntimeError("浏览器窗口已关闭。")
-                        html = page.content()
-                        if extract_token_from_html(html):
-                            break
-                        now = time.time()
-                        if now - last_notice >= 10:
-                            self.post("status", "等待页面加载 token；如出现验证，请在浏览器中完成...")
-                            last_notice = now
-                        page.wait_for_timeout(500)
-                    return html
-                finally:
-                    browser.close()
+            error = str(exc)
         finally:
-            stop_clash(log=lambda message: self.post("log", message))
+            try:
+                self.browser_session.close()
+                self.post("log", "已关闭 Chromium")
+            except Exception as exc:
+                self.post("log", f"关闭 Chromium 失败：{exc}")
+            self.post("parse_finished", result, error)
+
+    def _on_parse_finished(self, result, error):
+        self.page_opened = False
+        try:
+            if error is not None:
+                self._on_error(f"解析失败：{error}")
+            else:
+                self._on_parsed(*result)
+        finally:
+            messagebox.showinfo(
+                "请处理 Clash Party",
+                "解析已结束。\n\n"
+                "请现在退出 Clash Party，或将其切换到非全局模式（规则/直连）。\n"
+                "完成后点击“确定”。",
+            )
 
     def _on_parsed(self, main_url, video_url, session):
         if self.main_url and self.main_url != main_url:
@@ -328,6 +378,10 @@ class MissAvApp:
             self.post("merged", output, removed)
         except Exception as exc:
             self.post("error", f"合并失败：{exc}")
+
+    def _on_close(self):
+        self.browser_session.shutdown()
+        self.root.destroy()
 
     def _on_merged(self, output, removed):
         size = Path(output).stat().st_size
