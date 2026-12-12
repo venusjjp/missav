@@ -23,6 +23,7 @@ from parse import (
     extract_token_from_html,
     fetch_video_m3u8,
     get_best_stream,
+    normalize_token,
 )
 
 
@@ -42,6 +43,7 @@ class MissAvApp:
         self.events = queue.Queue()
         self.busy = False
         self.main_url = None
+        self.resolved_token = None
         self.video_url = None
         self.session = None
         self.task_dir = None
@@ -55,8 +57,9 @@ class MissAvApp:
         self.page_opened = False
 
         self.url_var = tk.StringVar()
+        self.token_var = tk.StringVar()
         self.output_var = tk.StringVar()
-        self.status_var = tk.StringVar(value="等待解析")
+        self.status_var = tk.StringVar(value="等待 Token")
 
         self._build_ui()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -66,7 +69,7 @@ class MissAvApp:
         frame = ttk.Frame(self.root, padding=12)
         frame.pack(fill="both", expand=True)
         frame.columnconfigure(1, weight=1)
-        frame.rowconfigure(4, weight=1)
+        frame.rowconfigure(5, weight=1)
 
         ttk.Label(frame, text="页面网址：").grid(row=0, column=0, sticky="w")
         self.url_entry = ttk.Entry(frame, textvariable=self.url_var)
@@ -74,21 +77,35 @@ class MissAvApp:
         self.url_entry.bind("<Return>", lambda _event: self.open_page())
         self.open_btn = ttk.Button(frame, text="打开网页", command=self.open_page)
         self.open_btn.grid(row=0, column=2, sticky="ew", padx=(0, 6))
-        self.parse_btn = ttk.Button(frame, text="解析", command=self.start_parse)
-        self.parse_btn.grid(row=0, column=3, sticky="ew", padx=(0, 6))
-        self.load_btn = ttk.Button(frame, text="载入 JSON", command=self.load_json)
-        self.load_btn.grid(row=0, column=4, sticky="ew")
+        self.parse_btn = ttk.Button(
+            frame, text="读取 Token", command=self.start_parse, state="disabled"
+        )
+        self.parse_btn.grid(row=0, column=3, sticky="ew")
 
-        ttk.Label(frame, text="保存文件：").grid(row=1, column=0, sticky="w", pady=(8, 0))
+        ttk.Label(frame, text="Token：").grid(row=1, column=0, sticky="w", pady=(8, 0))
+        self.token_entry = ttk.Entry(frame, textvariable=self.token_var)
+        self.token_entry.grid(row=1, column=1, sticky="ew", padx=(6, 6), pady=(8, 0))
+        self.token_entry.bind("<Return>", lambda _event: self.use_token())
+        self.use_token_btn = ttk.Button(
+            frame, text="直接使用", command=self.use_token
+        )
+        self.use_token_btn.grid(row=1, column=2, sticky="ew", padx=(0, 6), pady=(8, 0))
+        self.load_btn = ttk.Button(frame, text="载入 JSON", command=self.load_json)
+        self.load_btn.grid(row=1, column=3, sticky="ew", pady=(8, 0))
+
+        self.url_entry.bind("<KeyRelease>", self._invalidate_video)
+        self.token_entry.bind("<KeyRelease>", self._invalidate_video)
+
+        ttk.Label(frame, text="保存文件：").grid(row=2, column=0, sticky="w", pady=(8, 0))
         ttk.Entry(frame, textvariable=self.output_var).grid(
-            row=1, column=1, sticky="ew", padx=(6, 6), pady=(8, 0)
+            row=2, column=1, sticky="ew", padx=(6, 6), pady=(8, 0)
         )
         ttk.Button(frame, text="浏览...", command=self.choose_output).grid(
-            row=1, column=2, columnspan=3, sticky="ew", pady=(8, 0)
+            row=2, column=2, columnspan=2, sticky="ew", pady=(8, 0)
         )
 
         bar = ttk.Frame(frame)
-        bar.grid(row=2, column=0, columnspan=5, sticky="ew", pady=(10, 8))
+        bar.grid(row=3, column=0, columnspan=4, sticky="ew", pady=(10, 8))
         self.download_btn = ttk.Button(
             bar, text="下载", command=self.start_download, state="disabled"
         )
@@ -103,9 +120,9 @@ class MissAvApp:
         self.merge_btn.pack(side="left")
         ttk.Label(bar, textvariable=self.status_var).pack(side="left", padx=(12, 0))
 
-        ttk.Label(frame, text="运行日志：").grid(row=3, column=0, sticky="w")
+        ttk.Label(frame, text="运行日志：").grid(row=4, column=0, sticky="w")
         self.log_text = scrolledtext.ScrolledText(frame, height=20, state="disabled")
-        self.log_text.grid(row=4, column=0, columnspan=5, sticky="nsew", pady=(4, 0))
+        self.log_text.grid(row=5, column=0, columnspan=4, sticky="nsew", pady=(4, 0))
 
     def post(self, kind, *args):
         self.events.put((kind, args))
@@ -147,8 +164,13 @@ class MissAvApp:
     def _set_busy(self, busy):
         self.busy = busy
         self.open_btn.configure(state="disabled" if busy else "normal")
-        self.parse_btn.configure(state="disabled" if busy else "normal")
+        can_read_token = self.page_opened and not busy
+        self.parse_btn.configure(state="normal" if can_read_token else "disabled")
+        self.use_token_btn.configure(state="disabled" if busy else "normal")
         self.load_btn.configure(state="disabled" if busy else "normal")
+        entry_state = "disabled" if busy else "normal"
+        self.url_entry.configure(state=entry_state)
+        self.token_entry.configure(state=entry_state)
         can_download = bool(self.video_url) and not busy
         self.download_btn.configure(state="normal" if can_download else "disabled")
         can_stop = self.downloading and not self.stop_event.is_set()
@@ -169,17 +191,48 @@ class MissAvApp:
         if path:
             self.output_var.set(path)
 
+    def _input_url(self):
+        url = self.url_var.get().strip()
+        if not url:
+            messagebox.showwarning("提示", "请先输入视频页面网址。")
+            return None
+        if not url.lower().startswith(("http://", "https://")):
+            url = "https://" + url
+            self.url_var.set(url)
+        return url
+
+    def _input_token(self):
+        token = normalize_token(self.token_var.get())
+        if not token:
+            messagebox.showwarning("提示", "请输入有效的视频 Token。")
+            return None
+        self.token_var.set(token)
+        return token
+
+    def _invalidate_video(self, _event=None):
+        if self.busy or not self.video_url:
+            return
+
+        url = self.url_var.get().strip()
+        if url and not url.lower().startswith(("http://", "https://")):
+            url = "https://" + url
+        token = normalize_token(self.token_var.get())
+        if url == self.main_url and token == self.resolved_token:
+            return
+
+        self.video_url = None
+        self.session = None
+        self._on_status("网址或 Token 已修改，请重新获取")
+        self._log("网址或 Token 已修改，已清除当前 m3u8")
+        self._set_busy(False)
+
     def open_page(self):
         if self.busy:
             return
 
-        url = self.url_var.get().strip()
+        url = self._input_url()
         if not url:
-            messagebox.showwarning("提示", "请先输入视频页面网址。")
             return
-        if not url.lower().startswith(("http://", "https://")):
-            url = "https://" + url
-            self.url_var.set(url)
 
         self.page_opened = False
         self.video_url = None
@@ -203,12 +256,49 @@ class MissAvApp:
         self.page_opened = True
         if page_url:
             self._log(f"网页已打开：{page_url}")
-        self._on_status("网页已打开，请在浏览器中进入正式视频页面后点击“解析”")
+        self._on_status("网页已打开，请进入正式视频页面后点击“读取 Token”")
         self._set_busy(False)
 
     def _on_page_open_failed(self, message):
         self.page_opened = False
         self._on_error(message)
+
+    def use_token(self):
+        if self.busy:
+            return
+
+        main_url = self._input_url()
+        if not main_url:
+            return
+        token = self._input_token()
+        if not token:
+            return
+
+        self.video_url = None
+        self.session = None
+        self._set_busy(True)
+        self._on_status("正在使用 Token 获取视频...")
+        self._log("使用直接输入的 Token")
+        threading.Thread(
+            target=self._use_token_worker,
+            args=(main_url, token),
+            daemon=True,
+        ).start()
+
+    def _use_token_worker(self, main_url, token):
+        try:
+            info_path = self._save_task_info(main_url, token)
+            self.post("log", f"任务信息已保存：{info_path}")
+            video_url, session = self._resolve_video(main_url, token)
+            self.post("token_ready", main_url, token, video_url, session)
+        except Exception as exc:
+            self.post("error", f"Token 解析失败：{exc}")
+
+    def _on_token_ready(self, main_url, token, video_url, session):
+        self.url_var.set(main_url)
+        self.token_var.set(token)
+        self._on_parsed(main_url, video_url, session)
+        self._on_status("Token 已就绪，下载待命")
 
     def start_parse(self):
         if self.busy:
@@ -217,15 +307,15 @@ class MissAvApp:
         if not self.page_opened:
             messagebox.showwarning(
                 "提示",
-                "请先点击“打开网页”，并在浏览器中进入正式视频页面。",
+                "请先点击“打开网页”，并进入正式视频页面。",
             )
             return
 
         self.video_url = None
         self.session = None
         self._set_busy(True)
-        self._on_status("正在读取当前页面...")
-        self._log("开始解析当前页面")
+        self._on_status("正在读取网页 Token...")
+        self._log("开始从当前网页读取 Token")
         threading.Thread(target=self._parse_worker, daemon=True).start()
 
     def _parse_worker(self):
@@ -244,7 +334,7 @@ class MissAvApp:
             token = extract_token_from_html(html)
             if not token:
                 raise RuntimeError(
-                    "当前页面没有找到视频信息，请确认已经进入正式视频页面后再点击“解析”。"
+                    "当前页面没有找到 Token，请确认已经进入正式视频页面。"
                 )
 
             self.post("log", f"解析页面：{main_url}")
@@ -252,7 +342,7 @@ class MissAvApp:
             info_path = self._save_task_info(main_url, token)
             self.post("log", f"任务信息已保存：{info_path}")
             video_url, session = self._resolve_video(main_url, token)
-            result = (main_url, video_url, session)
+            result = (main_url, token, video_url, session)
         except Exception as exc:
             error = str(exc)
         finally:
@@ -286,9 +376,12 @@ class MissAvApp:
         self.page_opened = False
         try:
             if error is not None:
-                self._on_error(f"解析失败：{error}")
+                self._on_error(f"读取 Token 失败：{error}")
             else:
-                self._on_parsed(*result)
+                main_url, token, video_url, session = result
+                self.url_var.set(main_url)
+                self.token_var.set(token)
+                self._on_parsed(main_url, video_url, session)
         finally:
             messagebox.showinfo(
                 "请处理 Clash Party",
@@ -299,6 +392,7 @@ class MissAvApp:
 
     def _on_parsed(self, main_url, video_url, session):
         self.main_url = main_url
+        self.resolved_token = normalize_token(self.token_var.get())
         self.video_url = video_url
         self.session = session
         self.task_dir = self._task_dir(main_url)
@@ -383,18 +477,21 @@ class MissAvApp:
                 raise ValueError("JSON 内容格式不正确。")
 
             main_url = str(info.get("main_url", "")).strip()
-            token = str(info.get("token", "")).strip()
-            if not main_url or not token:
-                raise ValueError("JSON 中缺少 main_url 或 token。")
+            token = normalize_token(info.get("token"))
+            if not main_url:
+                raise ValueError("JSON 中缺少 main_url。")
+            if not token:
+                raise ValueError("JSON 中缺少有效的 token。")
 
             self.post("log", f"载入页面：{main_url}")
             video_url, session = self._resolve_video(main_url, token)
-            self.post("json_loaded", main_url, video_url, session)
+            self.post("json_loaded", main_url, token, video_url, session)
         except Exception as exc:
             self.post("load_failed", f"载入 JSON 失败：{exc}")
 
-    def _on_json_loaded(self, main_url, video_url, session):
+    def _on_json_loaded(self, main_url, token, video_url, session):
         self.url_var.set(main_url)
+        self.token_var.set(token)
         self._on_parsed(main_url, video_url, session)
         self._on_status("JSON 载入完成，下载待命")
 

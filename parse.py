@@ -5,11 +5,14 @@ from urllib.parse import urljoin
 import m3u8
 import requests
 
-# 匹配 <uuid>/seek/ 结构，返回 uuid
-PATTERN = re.compile(
-    r'([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})/seek/',
+UUID_PATTERN = re.compile(
+    r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12})",
     re.IGNORECASE,
 )
+
+# 匹配 <uuid>/seek/ 结构，返回 uuid
+PATTERN = re.compile(UUID_PATTERN.pattern + r"/seek/", re.IGNORECASE)
 
 TIMEOUT = 30
 
@@ -19,6 +22,14 @@ def extract_token_from_html(html):
         return None
 
     m = PATTERN.search(html.replace('\\/', '/'))
+    return m.group(1) if m else None
+
+
+def normalize_token(value):
+    if not value:
+        return None
+
+    m = UUID_PATTERN.search(str(value).strip())
     return m.group(1) if m else None
 
 
