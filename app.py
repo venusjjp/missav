@@ -1,3 +1,4 @@
+import json
 import os
 import queue
 import sys
@@ -29,7 +30,6 @@ if getattr(sys, "frozen", False):
     BASE_DIR = Path(sys.executable).resolve().parent
 else:
     BASE_DIR = Path(__file__).resolve().parent
-SEGMENT_DIR = BASE_DIR / "segments"
 
 
 class MissAvApp:
@@ -44,7 +44,11 @@ class MissAvApp:
         self.main_url = None
         self.video_url = None
         self.session = None
+        self.task_dir = None
+        self.segment_dir = None
         self.auto_output = ""
+        self.downloading = False
+        self.stop_event = threading.Event()
         self.browser_session = BrowserSession(
             log=lambda message: self.post("log", message)
         )
@@ -71,27 +75,37 @@ class MissAvApp:
         self.open_btn = ttk.Button(frame, text="打开网页", command=self.open_page)
         self.open_btn.grid(row=0, column=2, sticky="ew", padx=(0, 6))
         self.parse_btn = ttk.Button(frame, text="解析", command=self.start_parse)
-        self.parse_btn.grid(row=0, column=3, sticky="ew")
+        self.parse_btn.grid(row=0, column=3, sticky="ew", padx=(0, 6))
+        self.load_btn = ttk.Button(frame, text="载入 JSON", command=self.load_json)
+        self.load_btn.grid(row=0, column=4, sticky="ew")
 
         ttk.Label(frame, text="保存文件：").grid(row=1, column=0, sticky="w", pady=(8, 0))
         ttk.Entry(frame, textvariable=self.output_var).grid(
             row=1, column=1, sticky="ew", padx=(6, 6), pady=(8, 0)
         )
         ttk.Button(frame, text="浏览...", command=self.choose_output).grid(
-            row=1, column=2, columnspan=2, sticky="ew", pady=(8, 0)
+            row=1, column=2, columnspan=3, sticky="ew", pady=(8, 0)
         )
 
         bar = ttk.Frame(frame)
-        bar.grid(row=2, column=0, columnspan=4, sticky="ew", pady=(10, 8))
+        bar.grid(row=2, column=0, columnspan=5, sticky="ew", pady=(10, 8))
         self.download_btn = ttk.Button(
             bar, text="下载", command=self.start_download, state="disabled"
         )
-        self.download_btn.pack(side="left")
+        self.download_btn.pack(side="left", padx=(0, 6))
+        self.stop_btn = ttk.Button(
+            bar, text="停止", command=self.stop_download, state="disabled"
+        )
+        self.stop_btn.pack(side="left", padx=(0, 6))
+        self.merge_btn = ttk.Button(
+            bar, text="合并", command=self.start_merge, state="disabled"
+        )
+        self.merge_btn.pack(side="left")
         ttk.Label(bar, textvariable=self.status_var).pack(side="left", padx=(12, 0))
 
         ttk.Label(frame, text="运行日志：").grid(row=3, column=0, sticky="w")
         self.log_text = scrolledtext.ScrolledText(frame, height=20, state="disabled")
-        self.log_text.grid(row=4, column=0, columnspan=4, sticky="nsew", pady=(4, 0))
+        self.log_text.grid(row=4, column=0, columnspan=5, sticky="nsew", pady=(4, 0))
 
     def post(self, kind, *args):
         self.events.put((kind, args))
@@ -125,6 +139,8 @@ class MissAvApp:
     def _on_error(self, message):
         self._log(message)
         self.status_var.set("出错")
+        self.downloading = False
+        self.stop_event.set()
         self._set_busy(False)
         messagebox.showerror("错误", message)
 
@@ -132,8 +148,13 @@ class MissAvApp:
         self.busy = busy
         self.open_btn.configure(state="disabled" if busy else "normal")
         self.parse_btn.configure(state="disabled" if busy else "normal")
+        self.load_btn.configure(state="disabled" if busy else "normal")
         can_download = bool(self.video_url) and not busy
         self.download_btn.configure(state="normal" if can_download else "disabled")
+        can_stop = self.downloading and not self.stop_event.is_set()
+        self.stop_btn.configure(state="normal" if can_stop else "disabled")
+        can_merge = not busy and self._has_segments()
+        self.merge_btn.configure(state="normal" if can_merge else "disabled")
         self.root.configure(cursor="watch" if busy else "")
 
     def choose_output(self):
@@ -142,6 +163,8 @@ class MissAvApp:
         if initial:
             kwargs["initialfile"] = Path(initial).name
             kwargs["initialdir"] = str(Path(initial).parent)
+        elif self.task_dir:
+            kwargs["initialdir"] = str(self.task_dir)
         path = filedialog.asksaveasfilename(title="选择保存位置", **kwargs)
         if path:
             self.output_var.set(path)
@@ -226,22 +249,9 @@ class MissAvApp:
 
             self.post("log", f"解析页面：{main_url}")
             self.post("log", f"token：{token}")
-            playlist_url = build_playlist_m3u8_url(token)
-            headers = build_headers(main_url)
-            session = requests.Session()
-            session.headers.update(headers)
-            session.trust_env = False
-
-            self.post("status", "正在获取清晰度列表...")
-            _, playlist_text = fetch_video_m3u8(playlist_url, headers, session)
-            video_url = get_best_stream(playlist_text, base_url=playlist_url)
-            if not video_url:
-                raise RuntimeError("未能解析出视频 m3u8 地址。")
-
-            self.post("log", f"最高清晰度 m3u8：{video_url}")
-            self.post("status", "正在获取视频播放列表...")
-            video_url, video_text = fetch_video_m3u8(video_url, headers, session)
-            self.post("log", f"视频播放列表获取成功，共 {len(video_text):,} 字符")
+            info_path = self._save_task_info(main_url, token)
+            self.post("log", f"任务信息已保存：{info_path}")
+            video_url, session = self._resolve_video(main_url, token)
             result = (main_url, video_url, session)
         except Exception as exc:
             error = str(exc)
@@ -252,6 +262,25 @@ class MissAvApp:
             except Exception as exc:
                 self.post("log", f"关闭 Chromium 失败：{exc}")
             self.post("parse_finished", result, error)
+
+    def _resolve_video(self, main_url, token):
+        playlist_url = build_playlist_m3u8_url(token)
+        headers = build_headers(main_url)
+        session = requests.Session()
+        session.headers.update(headers)
+        session.trust_env = False
+
+        self.post("status", "正在获取清晰度列表...")
+        _, playlist_text = fetch_video_m3u8(playlist_url, headers, session)
+        video_url = get_best_stream(playlist_text, base_url=playlist_url)
+        if not video_url:
+            raise RuntimeError("未能解析出视频 m3u8 地址。")
+
+        self.post("log", f"最高清晰度 m3u8：{video_url}")
+        self.post("status", "正在获取视频播放列表...")
+        video_url, video_text = fetch_video_m3u8(video_url, headers, session)
+        self.post("log", f"视频播放列表获取成功，共 {len(video_text):,} 字符")
+        return video_url, session
 
     def _on_parse_finished(self, result, error):
         self.page_opened = False
@@ -269,14 +298,11 @@ class MissAvApp:
             )
 
     def _on_parsed(self, main_url, video_url, session):
-        if self.main_url and self.main_url != main_url:
-            removed = clear_segments(SEGMENT_DIR)
-            if removed:
-                self._log(f"页面网址已切换，清理旧片段 {removed} 个")
-
         self.main_url = main_url
         self.video_url = video_url
         self.session = session
+        self.task_dir = self._task_dir(main_url)
+        self.segment_dir = self.task_dir / "segments"
 
         current_output = self.output_var.get().strip()
         if not current_output or current_output == self.auto_output:
@@ -284,15 +310,35 @@ class MissAvApp:
             self.output_var.set(derived)
             self.auto_output = derived
 
-        self._log("解析完成，可以点击“下载”。")
-        self._on_status("解析完成")
+        self._log(f"下载目录：{self.task_dir}")
+        self._log("m3u8 已就绪，可以点击“下载”。")
+        self._on_status("下载待命")
         self._set_busy(False)
 
-    def _default_output_path(self, main_url):
+    @staticmethod
+    def _url_slug(main_url):
         slug = Path(urlparse(main_url).path.rstrip("/")).name or "video"
+        if slug in (".", ".."):
+            slug = "video"
         invalid = '<>:"/\\|?*'
-        slug = "".join("_" if char in invalid else char for char in slug)
-        return BASE_DIR / f"{slug}.mp4"
+        return "".join("_" if char in invalid else char for char in slug)
+
+    def _task_dir(self, main_url):
+        return BASE_DIR / self._url_slug(main_url)
+
+    def _default_output_path(self, main_url):
+        slug = self._url_slug(main_url)
+        return self._task_dir(main_url) / f"{slug}.mp4"
+
+    def _save_task_info(self, main_url, token):
+        slug = self._url_slug(main_url)
+        path = self._task_dir(main_url) / f"{slug}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps({"main_url": main_url, "token": token}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        return path
 
     def _output_path(self):
         raw = self.output_var.get().strip()
@@ -303,10 +349,54 @@ class MissAvApp:
         output = Path(raw).expanduser()
         if not output.is_absolute():
             output = BASE_DIR / output
-        if output == SEGMENT_DIR or SEGMENT_DIR in output.parents:
+        if self.segment_dir and (
+            output == self.segment_dir or self.segment_dir in output.parents
+        ):
             messagebox.showwarning("提示", "输出文件不能保存在 segments 目录中。")
             return None
         return output
+
+    def load_json(self):
+        if self.busy:
+            return
+
+        filename = filedialog.askopenfilename(
+            title="载入任务信息",
+            filetypes=[("JSON 文件", "*.json"), ("所有文件", "*.*")],
+        )
+        if not filename:
+            return
+
+        self.video_url = None
+        self.session = None
+        self._set_busy(True)
+        self._on_status("正在载入任务信息...")
+        self._log(f"正在载入：{filename}")
+        threading.Thread(
+            target=self._load_json_worker, args=(Path(filename),), daemon=True
+        ).start()
+
+    def _load_json_worker(self, filename):
+        try:
+            info = json.loads(filename.read_text(encoding="utf-8"))
+            if not isinstance(info, dict):
+                raise ValueError("JSON 内容格式不正确。")
+
+            main_url = str(info.get("main_url", "")).strip()
+            token = str(info.get("token", "")).strip()
+            if not main_url or not token:
+                raise ValueError("JSON 中缺少 main_url 或 token。")
+
+            self.post("log", f"载入页面：{main_url}")
+            video_url, session = self._resolve_video(main_url, token)
+            self.post("json_loaded", main_url, video_url, session)
+        except Exception as exc:
+            self.post("load_failed", f"载入 JSON 失败：{exc}")
+
+    def _on_json_loaded(self, main_url, video_url, session):
+        self.url_var.set(main_url)
+        self._on_parsed(main_url, video_url, session)
+        self._on_status("JSON 载入完成，下载待命")
 
     def start_download(self):
         if self.busy or not self.video_url or not self.session:
@@ -316,33 +406,87 @@ class MissAvApp:
         if output is None:
             return
 
+        self.stop_event.clear()
+        self.downloading = True
         self._set_busy(True)
         self._on_status("正在获取分段列表...")
         self._log(f"开始下载，输出文件：{output}")
         threading.Thread(target=self._download_worker, args=(output,), daemon=True).start()
 
+    def _has_segments(self):
+        return bool(
+            self.segment_dir
+            and self.segment_dir.exists()
+            and any(self.segment_dir.glob("*.ts"))
+        )
+
+    def start_merge(self):
+        if self.busy or not self._has_segments():
+            return
+
+        output = self._output_path()
+        if output is None:
+            return
+
+        self.stop_event.clear()
+        self.downloading = True
+        self._set_busy(True)
+        self._on_status("正在合并...")
+        self._log(f"开始手动合并 {self.segment_dir} 中的分段")
+        threading.Thread(
+            target=self._merge_worker, args=(output, False), daemon=True
+        ).start()
+
     def _download_worker(self, output):
         try:
+            if self.stop_event.is_set():
+                self.post("download_stopped")
+                return
+
             base, segments = parse_m3u8(self.video_url, self.session)
             if not segments:
                 raise RuntimeError("视频播放列表中没有找到任何分段。")
+            if self.stop_event.is_set():
+                self.post("download_stopped")
+                return
 
-            self.post("log", f"共 {len(segments)} 个分段，开始下载到 {SEGMENT_DIR}")
+            self.post("log", f"共 {len(segments)} 个分段，开始下载到 {self.segment_dir}")
             failed = download_segments(
                 segments,
                 base,
-                SEGMENT_DIR,
+                self.segment_dir,
                 self.session,
                 progress=lambda message: self.post("log", message),
+                stop_event=self.stop_event,
             )
 
-            if failed:
+            if self.stop_event.is_set():
+                self.post("download_stopped")
+            elif failed:
                 self.post("status", f"有 {len(failed)} 个分段下载失败")
                 self.post("missing", failed, output)
             else:
                 self.post("merge", output)
         except Exception as exc:
-            self.post("error", f"下载失败：{exc}")
+            if self.stop_event.is_set():
+                self.post("download_stopped")
+            else:
+                self.post("error", f"下载失败：{exc}")
+
+    def stop_download(self):
+        if not self.downloading or self.stop_event.is_set():
+            return
+
+        self.stop_event.set()
+        self.stop_btn.configure(state="disabled")
+        self._on_status("正在停止下载...")
+        self._log("正在停止当前下载任务")
+
+    def _on_download_stopped(self):
+        self.downloading = False
+        self._log("下载任务已停止，已下载分段会保留。")
+        self._on_status("下载已停止")
+        self._set_busy(False)
 
     def _on_missing(self, failed, output):
         self._log(f"缺失分段：{', '.join(failed)}")
@@ -359,35 +503,56 @@ class MissAvApp:
             self._on_status("正在合并...")
             threading.Thread(target=self._merge_worker, args=(output,), daemon=True).start()
         else:
+            self.downloading = False
             self._on_status("已保留已下载分段，可稍后重试")
-            self._log("用户取消合并，已下载分段保留在 segments 目录。")
+            self._log(f"用户取消合并，已下载分段保留在 {self.segment_dir}。")
             self._set_busy(False)
 
     def _on_merge(self, output):
+        if self.stop_event.is_set():
+            self._on_download_stopped()
+            return
         self._on_status("正在合并...")
         threading.Thread(target=self._merge_worker, args=(output,), daemon=True).start()
 
-    def _merge_worker(self, output):
+    def _merge_worker(self, output, cleanup=True):
         try:
             concat_ts(
-                SEGMENT_DIR,
+                self.segment_dir,
                 output,
                 progress=lambda message: self.post("log", message),
+                stop_event=self.stop_event,
             )
-            removed = clear_segments(SEGMENT_DIR)
-            self.post("merged", output, removed)
+            if self.stop_event.is_set():
+                Path(output).unlink(missing_ok=True)
+                self.post("download_stopped")
+                return
+            removed = clear_segments(self.segment_dir) if cleanup else 0
+            self.post("merged", output, cleanup, removed)
         except Exception as exc:
-            self.post("error", f"合并失败：{exc}")
+            if self.stop_event.is_set():
+                self.post("download_stopped")
+            else:
+                self.post("error", f"合并失败：{exc}")
 
     def _on_close(self):
+        if self.downloading:
+            self.stop_event.set()
+            self._log("正在停止下载并退出程序")
         self.browser_session.shutdown()
         self.root.destroy()
+        if self.downloading:
+            os._exit(0)
 
-    def _on_merged(self, output, removed):
+    def _on_merged(self, output, cleanup, removed):
         size = Path(output).stat().st_size
         self._log(f"已合并：{output}（{size:,} bytes）")
-        self._log(f"已清理 segments 中的 {removed} 个文件")
-        self._on_status("下载完成")
+        if cleanup:
+            self._log(f"已清理任务目录中的 {removed} 个分段文件")
+        else:
+            self._log("手动合并完成，已保留分段文件")
+        self.downloading = False
+        self._on_status("合并完成")
         self._set_busy(False)
         messagebox.showinfo("完成", f"视频已保存：\n{output}")
 

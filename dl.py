@@ -1,6 +1,6 @@
 from pathlib import Path
 from urllib.parse import urljoin
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import time
 import requests
 
@@ -31,12 +31,16 @@ def download_segments(segments, base, output_dir, session,
                       max_retries=MAX_RETRIES,
                       retry_delay=RETRY_DELAY,
                       timeout=TIMEOUT,
-                      progress=None):
-    """线程池并发下载所有分片到 output_dir，返回最终失败的片段文件名列表。"""
+                      progress=None,
+                      stop_event=None):
+    """下载分片并返回失败的片段；停止时返回 None。"""
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     failed = []
     report = progress or print
+
+    def stopped():
+        return stop_event is not None and stop_event.is_set()
 
     # 单个分片下载（带重试），闭包捕获 session / output_dir 等
     def download(i, seg):
@@ -49,6 +53,8 @@ def download_segments(segments, base, output_dir, session,
         part = output_dir / f"{name}.part"
         last_err = None
         for attempt in range(max_retries + 1):
+            if stopped():
+                break
             try:
                 resp = session.get(url, timeout=timeout)
                 resp.raise_for_status()
@@ -58,7 +64,16 @@ def download_segments(segments, base, output_dir, session,
             except Exception as e:
                 last_err = e
                 if attempt < max_retries:
-                    time.sleep(retry_delay)
+                    if stop_event:
+                        stop_event.wait(retry_delay)
+                    else:
+                        time.sleep(retry_delay)
+        if stopped():
+            try:
+                part.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return name, "stopped", 0
         try:
             part.unlink(missing_ok=True)
         except OSError:
@@ -70,15 +85,35 @@ def download_segments(segments, base, output_dir, session,
             pool.submit(download, i, s): f"{i:05d}.ts"
             for i, s in enumerate(segments)
         }
-        for done, fut in enumerate(as_completed(futures), 1):
-            name = futures[fut]
-            try:
-                _, status, size = fut.result()
-                report(f"{done}/{len(segments)}  {name}  {status}  {size:,} bytes")
-            except Exception as e:
-                failed.append(name)
-                report(f"{done}/{len(segments)}  {name}  failed: {e}")
+        pending = set(futures)
+        done_count = 0
+        while pending:
+            if stopped():
+                for future in pending:
+                    future.cancel()
+                report("下载已停止")
+                return None
+            done, pending = wait(
+                pending, timeout=0.2, return_when=FIRST_COMPLETED
+            )
+            for fut in done:
+                done_count += 1
+                name = futures[fut]
+                try:
+                    _, status, size = fut.result()
+                    report(
+                        f"{done_count}/{len(segments)}  {name}  "
+                        f"{status}  {size:,} bytes"
+                    )
+                except Exception as e:
+                    failed.append(name)
+                    report(
+                        f"{done_count}/{len(segments)}  {name}  failed: {e}"
+                    )
 
+    if stopped():
+        report("下载已停止")
+        return None
     failed.sort()
     if failed:
         report(f"下载结束，失败 {len(failed)} 个片段：{', '.join(failed)}")
@@ -87,7 +122,7 @@ def download_segments(segments, base, output_dir, session,
     return failed
 
 
-def concat_ts(segment_dir: Path, output_file: str, progress=None):
+def concat_ts(segment_dir: Path, output_file: str, progress=None, stop_event=None):
     segment_dir = Path(segment_dir)
     segments = sorted(segment_dir.glob("*.ts"))
     if not segments:
@@ -98,6 +133,9 @@ def concat_ts(segment_dir: Path, output_file: str, progress=None):
     report = progress or print
     with output_file.open("wb") as out:
         for i, segment in enumerate(segments, 1):
+            if stop_event is not None and stop_event.is_set():
+                report("合并已停止")
+                return None
             out.write(segment.read_bytes())
             if i == len(segments) or i % 20 == 0:
                 report(f"合并中 {i}/{len(segments)}")
